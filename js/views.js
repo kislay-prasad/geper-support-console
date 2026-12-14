@@ -72,8 +72,7 @@ export const priorityBadge = (p) => badge(priorityLabel(p), PRIORITY_TONES[p] ||
 
 // ---------- Support roles ----------
 
-// The four support roles. Today GEPER's platform has only "operator" and "operator_admin"; the support roles change in GEPER
-// maps them onto these. The console only hides what a role cannot do: GEPER checks every request again with the person's
+// The four support roles GEPER's platform returns (migration 0054). The older "operator" and "operator_admin" still map onto them. The console only hides what a role cannot do: GEPER checks every request again with the person's
 // own session, so hiding a button is a convenience, never the authority.
 export const ROLE_LABELS = Object.freeze({
   support_admin: "Support admin",
@@ -103,13 +102,21 @@ export function supportRole(me) {
 // reply, status, soma_draft, import: work a ticket. close: set a ticket to Closed. assign_any: assign to anyone.
 // take: assign a ticket to yourself or give back your own. soma_read: Soma's summary and similar tickets.
 const CAN = Object.freeze({
-  support_admin: ["reply", "status", "close", "assign_any", "take", "import", "soma_read", "soma_draft", "help_note"],
-  support_lead: ["reply", "status", "close", "assign_any", "take", "import", "soma_read", "soma_draft", "help_note"],
-  support_agent: ["reply", "status", "take", "import", "soma_read", "soma_draft", "help_note"],
+  support_admin: ["reply", "status", "close", "assign_any", "take", "import", "soma_read", "soma_draft", "help_note", "access"],
+  support_lead: ["reply", "status", "close", "assign_any", "take", "import", "soma_read", "soma_draft", "help_note", "access"],
+  support_agent: ["reply", "status", "take", "import", "soma_read", "soma_draft", "help_note", "access"],
   support_viewer: ["soma_read"],
 });
 
+// GEPER's answer to "who am I" lists the person's permissions (migration 0054). Where it does, they decide; the role table above is
+// only for a GEPER that does not send them yet.
+const NEEDS = Object.freeze({
+  reply: "ticket_work", status: "ticket_work", take: "ticket_work", import: "ticket_work", soma_draft: "ticket_work",
+  help_note: "ticket_work", access: "ticket_work", close: "ticket_close", assign_any: "ticket_assign", soma_read: "ticket_read",
+});
+
 export function can(me, what) {
+  if (me && Array.isArray(me.permissions) && me.permissions.length) return me.permissions.includes(NEEDS[what]);
   return (CAN[supportRole(me)] || []).includes(what);
 }
 
@@ -448,7 +455,7 @@ export function ticketHtml(me, t, { assignees = [], error = "", soma = {} } = {}
     section("Conversation", thread) +
     section("Attachment", attachmentHtml(t)) +
     offlineHtml(t) +
-    section("Support access", supportAccessHtml(t)) +
+    (can(me, "access") ? section("Support access", supportAccessHtml(t)) : "") +
     (can(me, "help_note") ? helpNoteHtml(t) : "") +
     `</div><aside class="facts-panel" aria-label="Ticket details">${section("Details", facts)}</aside></div>` +
     `<div class="reply-dock">${reply}</div></section>`;

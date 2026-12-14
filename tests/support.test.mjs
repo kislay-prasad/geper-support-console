@@ -248,6 +248,20 @@ test("the four support roles: what each one sees on a ticket", () => {
   assert.match(files, /read-only access/);
 });
 
+test("GEPER's permissions decide what the console shows, when GEPER sends them", () => {
+  const agent = { ...me, role: "support_agent", permissions: ["hospital_manage", "ticket_read", "ticket_work"] };
+  const leadP = { ...me, role: "support_lead", permissions: ["hospital_manage", "support_fix", "ticket_assign", "ticket_close", "ticket_read", "ticket_work"] };
+  const viewerP = { ...me, role: "support_viewer", permissions: ["ticket_read"] };
+  assert.ok(views.can(agent, "reply") && !views.can(agent, "close") && !views.can(agent, "assign_any"));
+  assert.ok(views.can(leadP, "close") && views.can(leadP, "assign_any"));
+  assert.ok(views.can(viewerP, "soma_read") && !views.can(viewerP, "reply") && !views.can(viewerP, "access"));
+  // permissions win over the role name
+  assert.equal(views.can({ role: "support_admin", permissions: ["ticket_read"] }, "reply"), false);
+  const g = { grant_id: "g1", granted_by_name: "Admin", granted_at: "2026-12-01T10:00:00Z", expires_at: "2026-12-01T14:00:00Z" };
+  assert.doesNotMatch(views.ticketHtml(viewerP, detail({ support_access: g })), /#\/access\//);
+  assert.match(views.ticketHtml(agent, detail({ support_access: g })), /#\/access\//);
+});
+
 test("Soma on a ticket: summary, similar tickets and a draft that is never sent", () => {
   const html = views.ticketHtml(me, detail());
   for (const a of ["soma-summary", "soma-similar", "soma-draft"]) assert.match(html, new RegExp(`data-action="${a}"`));

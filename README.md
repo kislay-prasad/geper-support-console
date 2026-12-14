@@ -29,7 +29,7 @@ The console shows each person only what their role can do. GEPER checks every re
 | Support agent | Reply, change status (not to Closed), take a free ticket or give back their own, import offline files, use Soma. |
 | Viewer | Read tickets, the lists and Soma's summary and similar tickets. No replies, no changes. |
 
-The role comes from `GET /platform/auth/me` (`role`, or a `roles` list). Today GEPER's platform has `operator_admin` (shown as Support admin) and `operator` (shown as Support agent); any role the console does not know is treated as a Viewer. The names `support_admin`, `support_lead`, `support_agent` and `support_viewer` must match what GEPER's support roles change returns.
+The role comes from `GET /platform/auth/me`: `role` is one of `support_admin`, `support_lead`, `support_agent` or `support_viewer`, and `permissions` lists what that role may do (`ticket_read`, `ticket_work`, `ticket_assign`, `ticket_close` and others). Where GEPER sends `permissions`, they decide which buttons show; otherwise the console falls back to the role name, and the older `operator_admin` and `operator` show as Support admin and Support agent. A role the console does not know is treated as a Viewer.
 
 ## Soma
 
