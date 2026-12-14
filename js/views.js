@@ -4,7 +4,7 @@ import {
   esc, fmtDateTime, fmtBytes, label, qs,
   STATUS_LABELS, STATUS_TONES, CATEGORY_LABELS, PRIORITY_LABELS, PRIORITY_TONES, PRIORITY_RANK, STATUSES, SOLVED_STATUSES,
 } from "./util.js";
-import { page, notice, badge, empty, table, dl, field, form, section } from "./ui.js";
+import { page, notice, badge, empty, table, dl, field, form, section, scoped } from "./ui.js";
 
 export const PAGE_SIZE = 50;
 
@@ -40,6 +40,8 @@ export function filterTickets(tickets, { status = "", org_id = "", assigned = ""
   });
 }
 
+export const SLA_FILTERS = Object.freeze(["overdue", "due_soon", "at_risk"]);
+
 // The query the queue sends for a set of filters. The list has no total, so ask for one more than a page.
 export function queueQuery(filters, meId) {
   const f = filters || {};
@@ -49,6 +51,8 @@ export function queueQuery(filters, meId) {
     org_id: f.org_id || "",
     assigned_to: f.assigned === "me" && meId ? meId : "",
     unassigned: f.assigned === "unassigned" ? "true" : "",
+    q: f.q ? String(f.q).trim().slice(0, 200) : "",
+    sla: SLA_FILTERS.includes(f.sla) ? f.sla : "",
     limit: PAGE_SIZE + 1,
     offset: offset || "",
   });
@@ -67,7 +71,31 @@ export function hospitalOptions(tickets, known = []) {
 export const statusLabel = (s) => label(STATUS_LABELS, s);
 export const categoryLabel = (c) => label(CATEGORY_LABELS, c);
 export const priorityLabel = (p) => label(PRIORITY_LABELS, p);
+export const PRIORITY_ORDER = Object.freeze(["urgent", "high", "normal", "low"]);
 export const statusBadge = (s) => badge(statusLabel(s), STATUS_TONES[s] || "muted");
+
+// ---------- Response-time targets (GEPER's migration 0057) ----------
+
+export const SLA_LABELS = Object.freeze({
+  on_track: "On track", due_soon: "Due soon", overdue: "Overdue", paused: "Paused, waiting on the hospital",
+  met: "Solved within target", missed: "Solved after target", none: "No target",
+});
+const SLA_TONES = Object.freeze({ on_track: "ok", due_soon: "warn", overdue: "danger", paused: "muted", met: "ok", missed: "warn", none: "muted" });
+export const SLA_FILTER_LABELS = Object.freeze({ at_risk: "Overdue or due soon", overdue: "Overdue", due_soon: "Due soon" });
+
+export function slaBadge(sla) {
+  if (!sla || !sla.state) return "";
+  return badge(SLA_LABELS[sla.state] || sla.state, SLA_TONES[sla.state] || "muted");
+}
+
+// What the clock is waiting for, in words: "First reply due 14 Dec, 10:00 IST".
+export function slaText(sla) {
+  if (!sla || !sla.state || sla.state === "none") return "No response-time target for this priority.";
+  if (sla.stage === "done") return `${SLA_LABELS[sla.state]}. Target was ${fmtDateTime(sla.resolution_due_at)}.`;
+  const what = sla.stage === "first_response" ? "First reply" : "Solve";
+  const lead = sla.state === "overdue" ? `${what} was due ${fmtDateTime(sla.due_at)}` : `${what} due ${fmtDateTime(sla.due_at)}`;
+  return sla.state === "paused" ? `${lead}. The clock does not count against GEPER while the ticket waits on the hospital.` : `${lead}.`;
+}
 export const priorityBadge = (p) => badge(priorityLabel(p), PRIORITY_TONES[p] || "muted");
 
 // ---------- Support roles ----------
@@ -101,11 +129,13 @@ export function supportRole(me) {
 // What each role may do in the console.
 // reply, status, soma_draft, import: work a ticket. close: set a ticket to Closed. assign_any: assign to anyone.
 // take: assign a ticket to yourself or give back your own. soma_read: Soma's summary and similar tickets.
+// fix: the safe fixes a hospital allowed (unlock, reset sign-in, postal address). team: run the support team. hospitals: set up hospitals.
+// note_add: write an internal note. note_read: read internal notes, metrics and help notes.
 const CAN = Object.freeze({
-  support_admin: ["reply", "status", "close", "assign_any", "take", "import", "soma_read", "soma_draft", "help_note", "access"],
-  support_lead: ["reply", "status", "close", "assign_any", "take", "import", "soma_read", "soma_draft", "help_note", "access"],
-  support_agent: ["reply", "status", "take", "import", "soma_read", "soma_draft", "help_note", "access"],
-  support_viewer: ["soma_read"],
+  support_admin: ["reply", "status", "close", "assign_any", "take", "import", "soma_read", "soma_draft", "help_note", "access", "fix", "team", "hospitals", "note_add", "note_read"],
+  support_lead: ["reply", "status", "close", "assign_any", "take", "import", "soma_read", "soma_draft", "help_note", "access", "fix", "note_add", "note_read"],
+  support_agent: ["reply", "status", "take", "import", "soma_read", "soma_draft", "help_note", "access", "note_add", "note_read"],
+  support_viewer: ["soma_read", "note_read"],
 });
 
 // GEPER's answer to "who am I" lists the person's permissions (migration 0054). Where it does, they decide; the role table above is
@@ -113,6 +143,7 @@ const CAN = Object.freeze({
 const NEEDS = Object.freeze({
   reply: "ticket_work", status: "ticket_work", take: "ticket_work", import: "ticket_work", soma_draft: "ticket_work",
   help_note: "ticket_work", access: "ticket_work", close: "ticket_close", assign_any: "ticket_assign", soma_read: "ticket_read",
+  fix: "support_fix", team: "staff_manage", hospitals: "hospital_manage", note_add: "ticket_work", note_read: "ticket_read",
 });
 
 export function can(me, what) {
@@ -128,6 +159,7 @@ export const VIEWS = Object.freeze({
   mine: { label: "Mine", filters: { assigned: "me" } },
   unassigned: { label: "Unassigned", filters: { assigned: "unassigned" } },
   waiting: { label: "Waiting on the hospital", filters: { status: "waiting_on_hospital" } },
+  late: { label: "Overdue or due soon", filters: { sla: "at_risk" } },
 });
 
 export function viewOf(query) {
@@ -143,6 +175,8 @@ export function filtersFor(query) {
     status: q.status || own.status || "",
     org_id: q.org_id || "",
     assigned: q.assigned || own.assigned || "",
+    sla: SLA_FILTERS.includes(q.sla) ? q.sla : own.sla || "",
+    q: typeof q.q === "string" ? q.q.slice(0, 200) : "",
     offset: q.offset || "",
     view: viewOf(q),
   };
@@ -157,7 +191,10 @@ export function navHtml(me, current, query = {}) {
     .map(([key, v]) => item(key === "all" ? "#/" : `#/?view=${key}`, v.label, onQueue && view === key))
     .join("");
   return `<ul class="nav-lists" aria-label="Ticket lists">${lists}</ul>` +
-    `<ul class="nav-other">${item("#/files", "Offline files", current === "files")}</ul>` +
+    `<ul class="nav-other">${item("#/files", "Offline files", current === "files")}` +
+    (can(me, "note_read") ? item("#/metrics", "Metrics", current === "metrics") + item("#/help-notes", "Help notes", current === "help-notes") : "") +
+    item("#/hospitals", "Hospitals", current === "hospitals") +
+    (can(me, "team") ? item("#/team", "Support team", current === "team") : "") + `</ul>` +
     `<div class="who"><p><strong>${esc(me.display_name || me.email)}</strong><span>${esc(ROLE_LABELS[supportRole(me)])}</span></p>` +
     `<button type="button" class="link-button" data-action="sign-out">Sign out</button></div>`;
 }
@@ -197,7 +234,9 @@ function itemHtml(t, meId, selected, view, now) {
   const id = String(t.ticket_id);
   const href = `#/tickets/${encodeURIComponent(id)}${view !== "all" ? `?view=${view}` : ""}`;
   const marks = (t.has_attachment ? ' <span class="small">(attachment)</span>' : "") + (t.imported_at ? ' <span class="small">(offline)</span>' : "");
-  const pill = t.priority === "urgent" || t.priority === "high" ? priorityBadge(t.priority) : statusBadge(t.status);
+  const pill = (t.priority === "urgent" || t.priority === "high" ? priorityBadge(t.priority) : statusBadge(t.status)) +
+    (t.sla && (t.sla.state === "overdue" || t.sla.state === "due_soon") ? ` ${slaBadge(t.sla)}` : "") +
+    (t.note_count ? ` <span class="small">(${esc(t.note_count)} ${Number(t.note_count) === 1 ? "note" : "notes"})</span>` : "");
   return `<li><a class="item item-${esc(t.priority)}" href="${esc(href)}"${selected ? ' aria-current="true"' : ""}>` +
     `<span class="item-org">${esc(t.organisation_name)}</span><span class="item-when">${esc(ago(t.updated_at, now))}</span>` +
     `<span class="item-subject">${esc(t.subject)}${marks}</span>` +
@@ -216,14 +255,23 @@ export function queueHtml(me, data, filters = {}, { hospitals = [], selected = "
   const statusOpts = [["", "Any status"], ...STATUSES.map((s) => [s, STATUS_LABELS[s]])];
   const orgOpts = [["", "Any hospital"], ...hospitalOptions(raw, hospitals)];
   const assignOpts = [["", "Anyone"], ["me", "Assigned to me"], ["unassigned", "Unassigned"]];
+  const slaOpts = [["", "Any"], ...Object.entries(SLA_FILTER_LABELS)];
   const filterForm = form("queue-filter",
+    `<input type="hidden" name="q" value="${esc(filters.q || "")}">` +
     field("status", "Status", { options: statusOpts, value: filters.status || "" }) +
     field("org_id", "Hospital", { options: orgOpts, value: filters.org_id || "" }) +
-    field("assigned", "Assigned to", { options: assignOpts, value: filters.assigned || "" }),
+    field("assigned", "Assigned to", { options: assignOpts, value: filters.assigned || "" }) +
+    field("sla", "Response time", { options: slaOpts, value: filters.sla || "" }),
     { submit: "Show tickets", className: "filters", data: { view } });
-  const chosen = [filters.status && !VIEWS[view].filters.status, filters.org_id, filters.assigned && !VIEWS[view].filters.assigned].some(Boolean);
+  const chosen = [filters.status && !VIEWS[view].filters.status, filters.org_id, filters.assigned && !VIEWS[view].filters.assigned,
+    filters.sla && !VIEWS[view].filters.sla].some(Boolean);
+  const searchForm = `<form data-form="queue-search" data-view="${esc(view)}" class="search" role="search" novalidate>` +
+    `<label for="f-q" class="visually-hidden">Search tickets</label>` +
+    `<input id="f-q" name="q" type="search" maxlength="200" value="${esc(filters.q || "")}" placeholder="Search subject, replies, notes, hospital or GS- number">` +
+    `<button type="submit" class="btn">Search</button>` +
+    (filters.q ? `<a class="btn" href="${esc("#/" + qs({ view: view === "all" ? "" : view }))}">Clear</a>` : "") + `</form>`;
 
-  const base = { view: view === "all" ? "" : view, status: filters.status, org_id: filters.org_id, assigned: filters.assigned };
+  const base = { view: view === "all" ? "" : view, status: filters.status, org_id: filters.org_id, assigned: filters.assigned, sla: filters.sla, q: filters.q };
   const hrefFor = (o) => "#/" + qs({ ...base, offset: o || "" });
   const prev = offset > 0 ? `<a class="btn" href="${esc(hrefFor(Math.max(0, offset - PAGE_SIZE)))}">Previous</a>` : "";
   const next = hasMore ? `<a class="btn" href="${esc(hrefFor(offset + PAGE_SIZE))}">Next</a>` : "";
@@ -237,7 +285,7 @@ export function queueHtml(me, data, filters = {}, { hospitals = [], selected = "
     ? `<ol class="items" aria-label="Tickets">${rows.map((t) => itemHtml(t, meId, String(t.ticket_id) === String(selected), view, now)).join("")}</ol>`
     : empty("No tickets match these filters.");
   const side = `<section class="list" aria-label="Ticket list"><header class="list-head">${heading}` +
-    `<p class="lede">${rows.length} ${rows.length === 1 ? "ticket" : "tickets"}, urgent first</p>` +
+    `<p class="lede">${rows.length} ${rows.length === 1 ? "ticket" : "tickets"}${filters.q ? ` matching "${esc(filters.q)}"` : ""}, urgent first</p>` + searchForm +
     `<details class="filter-box"${chosen ? " open" : ""}><summary>Filter</summary>${filterForm}</details></header>` +
     (data && data.error ? notice(data.error, "danger") : "") + list + pager + `</section>`;
   const right = detail || `<section class="detail detail-empty" aria-label="Ticket"><p>Choose a ticket to read and answer it.</p></section>`;
@@ -299,11 +347,14 @@ export function supportAccessHtml(t) {
     return empty("The hospital has not allowed support access on this ticket. Ask the administrator in a reply if you need to see their settings, users or error logs.");
   }
   const id = encodeURIComponent(String(t.ticket_id));
-  return notice(`${g.granted_by_name || "A hospital administrator"} allowed access until ${fmtDateTime(g.expires_at)}. Everything you open is recorded in the hospital's audit log.`, "info") +
-    `<p><a class="btn" href="#/access/${id}">View settings, users and error logs</a></p>`;
+  const kind = g.allows_actions
+    ? "Read and fix: support may also unlock an account, send a sign-in reset or correct the postal address."
+    : "Read only.";
+  return notice(`${g.granted_by_name || "A hospital administrator"} allowed access until ${fmtDateTime(g.expires_at)}. ${kind} Everything you open is recorded in the hospital's audit log.`, "info") +
+    `<p><a class="btn" href="#/access/${id}">${g.allows_actions ? "View and fix settings, users and error logs" : "View settings, users and error logs"}</a></p>`;
 }
 
-export function accessHtml(t, { settings = null, users = [], errors = [], error = "" } = {}) {
+export function accessHtml(t, { settings = null, users = [], errors = [], error = "", me = null } = {}) {
   const id = encodeURIComponent(String(t.ticket_id));
   const back = `<a class="btn" href="#/tickets/${id}">Back to ticket</a>`;
   if (!t.support_access) {
@@ -334,12 +385,100 @@ export function accessHtml(t, { settings = null, users = [], errors = [], error 
     { label: "Outcome", render: (e) => esc(e.outcome || "") },
     { label: "Role", render: (e) => esc(e.actor_role || "") },
   ];
+  const fixes = Boolean(t.support_access.allows_actions);
+  const mode = fixes
+    ? "Read and fix. Each fix needs a fresh authenticator code, is recorded in the hospital's audit log and on the ticket, and the administrator is emailed."
+    : "Read only. The hospital did not allow fixes, so ask the administrator in a reply to make any change.";
   return page("Support access", notice(error, "danger") +
-    notice(`Allowed until ${fmtDateTime(t.support_access.expires_at)}. Read only. Every view is recorded in the hospital's audit log.`, "info") +
+    notice(`Allowed until ${fmtDateTime(t.support_access.expires_at)}. ${mode} Every view is recorded in the hospital's audit log.`, "info") +
+    (fixes ? safeFixesHtml(me, t, { users, settings }) : "") +
     section("Settings", settingsBlock) +
     section("Users", table(userCols, users, { caption: "Hospital users", emptyText: "No users." })) +
-    section("Errors in the last 7 days", table(errCols, errors, { caption: "Recent errors", emptyText: "No errors recorded." })),
+    section("Errors in the last 7 days", table(errCols, errors, { caption: "Recent errors", emptyText: "No errors recorded." })) +
+    actionsDoneHtml(t),
     { lede: `${t.reference || ""} from ${t.organisation_name || "a hospital"}`, actions: back });
+}
+
+// ---------- Internal notes (GEPER's migration 0057) ----------
+
+// GEPER's own working notes on a ticket. Only the support team sees them: they are never sent to the hospital, emailed or put in a reply file.
+export function notesHtml(me, t, notes, error = "") {
+  const list = Array.isArray(notes) ? notes : [];
+  const body = error
+    ? notice(error, "warn")
+    : list.length
+      ? `<ol class="notes">${list.map((n) => `<li><p class="msg-head"><strong>${esc(n.author_name || "GEPER support")}</strong><span class="small">${esc(fmtDateTime(n.created_at))}</span></p><p class="body-text">${esc(n.body)}</p></li>`).join("")}</ol>`
+      : empty("No internal notes yet.");
+  const add = can(me, "note_add")
+    ? scoped(form("note", field("body", "Add an internal note", { type: "textarea", rows: 3, maxlength: "5000", required: true, hint: "What you tried, who to ask, why it waits. Up to 5,000 characters." }),
+      { submit: "Add note", data: { id: String(t.ticket_id) } }), "n")
+    : "";
+  return `<section class="panel panel-internal" aria-labelledby="notes-title"><h2 id="notes-title">Internal notes</h2>` +
+    `<p class="small">Only GEPER's support team sees these. They are never sent to the hospital.</p>${body}${add}</section>`;
+}
+
+// ---------- Safe fixes (GEPER's migration 0053) ----------
+
+export const FIX_SETTINGS = Object.freeze({
+  address_line1: "Address line 1", address_line2: "Address line 2", city: "City", region: "State or region", postal_code: "PIN or postal code", country: "Country (2 letters)",
+});
+
+// A person support may unlock or reset: not a system account, not disabled. GEPER refuses the rest (administrators reset each other).
+function fixable(u) { return u && !u.is_system_account && !u.disabled; }
+function isAdministrator(u) { return (u.roles || []).some((r) => String(r).toLowerCase() === "administrator"); }
+
+export function safeFixesHtml(me, t, { users = [], settings = null } = {}) {
+  const id = String(t.ticket_id);
+  if (!can(me, "fix")) {
+    return section("Safe fixes", notice("The hospital allowed fixes on this ticket. A support lead or admin can make them.", "info"));
+  }
+  const code = field("totp_code", "Authenticator code", { required: true, autocomplete: "one-time-code", inputmode: "numeric", maxlength: "32", hint: "A fresh code from your authenticator app." });
+  const people = (users || []).filter(fixable);
+  const unlockable = people.filter((u) => u.locked);
+  const resettable = people.filter((u) => !isAdministrator(u));
+  const opt = (u) => [String(u.user_id), `${u.full_name || u.email} (${u.email})`];
+  const unlock = unlockable.length
+    ? form("fix-unlock", field("staff_account_id", "Locked account", { options: unlockable.map(opt), required: true }) + code,
+      { submit: "Unlock account", data: { id } })
+    : empty("No account is locked right now.");
+  const reset = resettable.length
+    ? form("fix-reset", notice("This ends the person's sessions and emails them a link to choose a new password. You never see the link or the password. Administrators cannot be reset by support.", "warn") +
+      field("staff_account_id", "Staff member", { options: resettable.map(opt), required: true }) + code,
+      { submit: "Send sign-in reset", data: { id } })
+    : empty("No account here can be reset by support.");
+  const s = settings || {};
+  const setting = form("fix-setting",
+    field("setting", "Address field", { options: Object.entries(FIX_SETTINGS).map(([k, l]) => [k, `${l}: ${s[k] || "not set"}`]), required: true }) +
+    field("value", "New value", { maxlength: "500", hint: "Leave empty to clear the field. Only the postal address can be changed here." }) + code,
+    { submit: "Change address field", data: { id } });
+  return `<section class="panel" aria-labelledby="fixes-title"><h2 id="fixes-title">Safe fixes</h2>` +
+    `<p>Each fix needs a fresh authenticator code. Patient records, reports, roles and security settings can never be changed here.</p>` +
+    `<div class="fix-grid"><div><h3>Unlock an account</h3>${scoped(unlock, "u")}</div><div><h3>Reset a sign-in</h3>${scoped(reset, "r")}</div><div><h3>Correct the postal address</h3>${scoped(setting, "s")}</div></div></section>`;
+}
+
+const ACTION_LABELS = Object.freeze({ staff_unlocked: "Unlocked", staff_sign_in_reset: "Sign-in reset sent", setting_changed: "Address changed" });
+
+export function actionsDoneHtml(t) {
+  const done = Array.isArray(t && t.support_actions) ? t.support_actions : [];
+  if (!done.length) return "";
+  const cols = [
+    { label: "When", render: (a) => esc(fmtDateTime(a.created_at)) },
+    { label: "Fix", render: (a) => esc(ACTION_LABELS[a.action] || a.action) },
+    { label: "On", render: (a) => esc(a.target_name || (a.setting ? `${FIX_SETTINGS[a.setting] || a.setting}: ${a.old_value || "empty"} to ${a.new_value || "empty"}` : "")) },
+    { label: "By", render: (a) => esc(a.operator_name || "GEPER support") },
+  ];
+  return section("Fixes made on this ticket", table(cols, done, { caption: "Fixes made on this ticket" }));
+}
+
+// What one fix did, in words, for the notice after it.
+export function fixSummary(result) {
+  const r = result || {};
+  if (r.action === "staff_unlocked") return `Unlocked ${r.target_name || "the account"}. The administrator has been emailed.`;
+  if (r.action === "staff_sign_in_reset") {
+    return `Sent a sign-in reset to ${r.sent_to || "the person's own address"}${r.link_expires_at ? `. The link works until ${fmtDateTime(r.link_expires_at)}` : ""}. ${Number(r.sessions_ended) || 0} sessions ended.`;
+  }
+  if (r.action === "setting_changed") return `Changed ${FIX_SETTINGS[r.setting] || r.setting} to "${r.new_value || "empty"}".`;
+  return "Done.";
 }
 
 // ---------- Soma ----------
@@ -385,7 +524,7 @@ export function somaHtml(me, t, soma = {}) {
     `<div class="soma-actions">${buttons}</div><div id="soma-results" aria-live="polite">${somaResultsHtml(soma)}</div></section>`;
 }
 
-export function ticketHtml(me, t, { assignees = [], error = "", soma = {} } = {}) {
+export function ticketHtml(me, t, { assignees = [], error = "", soma = {}, notes = null, notesError = "" } = {}) {
   const meId = me && me.operator_id;
   const id = String(t.ticket_id);
   const closed = t.status === "closed";
@@ -426,6 +565,7 @@ export function ticketHtml(me, t, { assignees = [], error = "", soma = {} } = {}
     ["Last update", esc(fmtDateTime(t.updated_at))],
     ["Assigned to", esc(t.assigned_operator_id ? (mine ? "You" : t.assigned_name || "Another operator") : "Nobody")],
     ["Came in", esc(t.imported_at ? "Offline, by signed file" : "Online")],
+    t.sla ? ["Response time", `${slaBadge(t.sla)}<br><span class="small">${esc(slaText(t.sla))}</span>`] : null,
   ]);
 
   const opening = `<li class="msg-hospital"><p class="msg-head"><strong>${esc(t.created_by_name ? `${t.created_by_name}, hospital administrator` : "Hospital administrator")}</strong>` +
@@ -453,6 +593,7 @@ export function ticketHtml(me, t, { assignees = [], error = "", soma = {} } = {}
     `<div class="detail-body"><div class="conversation">` +
     somaHtml(me, t, soma) +
     section("Conversation", thread) +
+    (can(me, "note_read") ? notesHtml(me, t, notes, notesError) : "") +
     section("Attachment", attachmentHtml(t)) +
     offlineHtml(t) +
     (can(me, "access") ? section("Support access", supportAccessHtml(t)) : "") +
