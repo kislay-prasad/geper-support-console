@@ -70,13 +70,89 @@ export const priorityLabel = (p) => label(PRIORITY_LABELS, p);
 export const statusBadge = (s) => badge(statusLabel(s), STATUS_TONES[s] || "muted");
 export const priorityBadge = (p) => badge(priorityLabel(p), PRIORITY_TONES[p] || "muted");
 
+// ---------- Support roles ----------
+
+// The four support roles. Today GEPER's platform has only "operator" and "operator_admin"; the support roles change in GEPER
+// maps them onto these. The console only hides what a role cannot do: GEPER checks every request again with the person's
+// own session, so hiding a button is a convenience, never the authority.
+export const ROLE_LABELS = Object.freeze({
+  support_admin: "Support admin",
+  support_lead: "Support lead",
+  support_agent: "Support agent",
+  support_viewer: "Viewer",
+});
+
+const ROLE_ALIASES = Object.freeze({
+  support_admin: "support_admin", admin: "support_admin", operator_admin: "support_admin",
+  support_lead: "support_lead", lead: "support_lead",
+  support_agent: "support_agent", agent: "support_agent", operator: "support_agent",
+  support_viewer: "support_viewer", viewer: "support_viewer", read_only: "support_viewer",
+});
+const ROLE_ORDER = ["support_admin", "support_lead", "support_agent", "support_viewer"];
+
+// The strongest support role the person holds. Someone with no role the console knows is treated as a viewer.
+export function supportRole(me) {
+  if (!me) return "support_viewer";
+  const held = [me.role, ...(Array.isArray(me.roles) ? me.roles : [])]
+    .map((r) => ROLE_ALIASES[String(r || "").toLowerCase()])
+    .filter(Boolean);
+  return ROLE_ORDER.find((r) => held.includes(r)) || "support_viewer";
+}
+
+// What each role may do in the console.
+// reply, status, soma_draft, import: work a ticket. close: set a ticket to Closed. assign_any: assign to anyone.
+// take: assign a ticket to yourself or give back your own. soma_read: Soma's summary and similar tickets.
+const CAN = Object.freeze({
+  support_admin: ["reply", "status", "close", "assign_any", "take", "import", "soma_read", "soma_draft", "help_note"],
+  support_lead: ["reply", "status", "close", "assign_any", "take", "import", "soma_read", "soma_draft", "help_note"],
+  support_agent: ["reply", "status", "take", "import", "soma_read", "soma_draft", "help_note"],
+  support_viewer: ["soma_read"],
+});
+
+export function can(me, what) {
+  return (CAN[supportRole(me)] || []).includes(what);
+}
+
 // ---------- Navigation ----------
 
-export function navHtml(me, current) {
+// The queue's lists. Each is a set of filters on GEPER's ticket list.
+export const VIEWS = Object.freeze({
+  all: { label: "All tickets", filters: {} },
+  mine: { label: "Mine", filters: { assigned: "me" } },
+  unassigned: { label: "Unassigned", filters: { assigned: "unassigned" } },
+  waiting: { label: "Waiting on the hospital", filters: { status: "waiting_on_hospital" } },
+});
+
+export function viewOf(query) {
+  const v = query && query.view;
+  return Object.prototype.hasOwnProperty.call(VIEWS, v) ? v : "all";
+}
+
+// The filters a queue request uses: the list's own, then any the person chose on top.
+export function filtersFor(query) {
+  const q = query || {};
+  const own = VIEWS[viewOf(q)].filters;
+  return {
+    status: q.status || own.status || "",
+    org_id: q.org_id || "",
+    assigned: q.assigned || own.assigned || "",
+    offset: q.offset || "",
+    view: viewOf(q),
+  };
+}
+
+export function navHtml(me, current, query = {}) {
   if (!me) return "";
-  const link = (href, text, here) => `<li><a href="${href}"${here ? ' aria-current="page"' : ""}>${esc(text)}</a></li>`;
-  return `<ul>${link("#/", "Tickets", current === "" || current === "tickets" || current === "access")}${link("#/files", "Offline files", current === "files")}</ul>` +
-    `<ul><li class="who">${esc(me.display_name || me.email)}</li><li><button type="button" class="link-button" data-action="sign-out">Sign out</button></li></ul>`;
+  const onQueue = current === "" || current === "tickets" || current === "access";
+  const view = viewOf(query);
+  const item = (href, text, here) => `<li><a href="${href}"${here ? ' aria-current="page"' : ""}>${esc(text)}</a></li>`;
+  const lists = Object.entries(VIEWS)
+    .map(([key, v]) => item(key === "all" ? "#/" : `#/?view=${key}`, v.label, onQueue && view === key))
+    .join("");
+  return `<ul class="nav-lists" aria-label="Ticket lists">${lists}</ul>` +
+    `<ul class="nav-other">${item("#/files", "Offline files", current === "files")}</ul>` +
+    `<div class="who"><p><strong>${esc(me.display_name || me.email)}</strong><span>${esc(ROLE_LABELS[supportRole(me)])}</span></p>` +
+    `<button type="button" class="link-button" data-action="sign-out">Sign out</button></div>`;
 }
 
 // ---------- Sign-in ----------
@@ -87,7 +163,8 @@ export function signInHtml({ email = "", error = "" } = {}) {
     field("email", "Email", { type: "email", value: email, required: true, autocomplete: "username" }) +
     field("password", "Password", { type: "password", required: true, autocomplete: "current-password" }) +
     field("totp_code", "Authenticator code", { required: true, autocomplete: "one-time-code", inputmode: "numeric", maxlength: "32", hint: "The 6-digit code from your authenticator app, or one of your backup codes." });
-  return `<div class="auth-card">${page("Sign in to GEPER support", form("signin", inner, { submit: "Sign in" }), { lede: "For GEPER platform operators only." })}</div>`;
+  return `<div class="auth-card"><p class="auth-brand"><img src="img/geper-mark.png" alt="GEPER" width="48" height="30"><span>Relay</span></p>` +
+    page("Sign in to Relay", form("signin", inner, { submit: "Sign in" }), { lede: "Hospitals ask. GEPER answers. For GEPER's support team only." }) + `</div>`;
 }
 
 // ---------- Queue ----------
@@ -98,12 +175,36 @@ function assignedText(t, meId) {
   return t.assigned_name || "Another operator";
 }
 
-export function queueHtml(me, data, filters = {}, { hospitals = [] } = {}) {
+// How long ago, in a few words.
+export function ago(iso, now = Date.now()) {
+  const t = Date.parse(iso || "");
+  if (Number.isNaN(t)) return "";
+  const min = Math.max(0, Math.round((now - t) / 60000));
+  if (min < 60) return `${min} min ago`;
+  const h = Math.round(min / 60);
+  if (h < 24) return `${h} h ago`;
+  return `${Math.round(h / 24)} d ago`;
+}
+
+function itemHtml(t, meId, selected, view, now) {
+  const id = String(t.ticket_id);
+  const href = `#/tickets/${encodeURIComponent(id)}${view !== "all" ? `?view=${view}` : ""}`;
+  const marks = (t.has_attachment ? ' <span class="small">(attachment)</span>' : "") + (t.imported_at ? ' <span class="small">(offline)</span>' : "");
+  const pill = t.priority === "urgent" || t.priority === "high" ? priorityBadge(t.priority) : statusBadge(t.status);
+  return `<li><a class="item item-${esc(t.priority)}" href="${esc(href)}"${selected ? ' aria-current="true"' : ""}>` +
+    `<span class="item-org">${esc(t.organisation_name)}</span><span class="item-when">${esc(ago(t.updated_at, now))}</span>` +
+    `<span class="item-subject">${esc(t.subject)}${marks}</span>` +
+    `<span class="item-meta"><code>${esc(t.reference)}</code> ${esc(assignedText(t, meId))} ${pill}</span></a></li>`;
+}
+
+// The ticket list. With `detail` (a ticket's HTML) the list sits beside it and the ticket holds the page's one h1.
+export function queueHtml(me, data, filters = {}, { hospitals = [], selected = "", detail = "", now = Date.now() } = {}) {
   const meId = me && me.operator_id;
   const raw = (data && Array.isArray(data.tickets) ? data.tickets : []);
   const offset = Math.max(0, parseInt(filters.offset, 10) || 0);
   const hasMore = raw.length > PAGE_SIZE;
   const rows = sortTickets(filterTickets(raw.slice(0, PAGE_SIZE), { ...filters, meId }));
+  const view = Object.prototype.hasOwnProperty.call(VIEWS, filters.view) ? filters.view : "all";
 
   const statusOpts = [["", "Any status"], ...STATUSES.map((s) => [s, STATUS_LABELS[s]])];
   const orgOpts = [["", "Any hospital"], ...hospitalOptions(raw, hospitals)];
@@ -112,19 +213,10 @@ export function queueHtml(me, data, filters = {}, { hospitals = [] } = {}) {
     field("status", "Status", { options: statusOpts, value: filters.status || "" }) +
     field("org_id", "Hospital", { options: orgOpts, value: filters.org_id || "" }) +
     field("assigned", "Assigned to", { options: assignOpts, value: filters.assigned || "" }),
-    { submit: "Show tickets", className: "filters" });
+    { submit: "Show tickets", className: "filters", data: { view } });
+  const chosen = [filters.status && !VIEWS[view].filters.status, filters.org_id, filters.assigned && !VIEWS[view].filters.assigned].some(Boolean);
 
-  const cols = [
-    { label: "Reference", render: (t) => `<a href="#/tickets/${encodeURIComponent(String(t.ticket_id))}"><code>${esc(t.reference)}</code></a>` },
-    { label: "Hospital", render: (t) => esc(t.organisation_name) },
-    { label: "Subject", render: (t) => `${esc(t.subject)}${t.has_attachment ? ' <span class="small">(attachment)</span>' : ""}${t.imported_at ? ' <span class="small">(offline)</span>' : ""}` },
-    { label: "Priority", render: (t) => priorityBadge(t.priority) },
-    { label: "Status", render: (t) => statusBadge(t.status) },
-    { label: "Assigned", render: (t) => esc(assignedText(t, meId)) },
-    { label: "Updated", render: (t) => esc(fmtDateTime(t.updated_at)) },
-  ];
-
-  const base = { status: filters.status, org_id: filters.org_id, assigned: filters.assigned };
+  const base = { view: view === "all" ? "" : view, status: filters.status, org_id: filters.org_id, assigned: filters.assigned };
   const hrefFor = (o) => "#/" + qs({ ...base, offset: o || "" });
   const prev = offset > 0 ? `<a class="btn" href="${esc(hrefFor(Math.max(0, offset - PAGE_SIZE)))}">Previous</a>` : "";
   const next = hasMore ? `<a class="btn" href="${esc(hrefFor(offset + PAGE_SIZE))}">Next</a>` : "";
@@ -132,11 +224,17 @@ export function queueHtml(me, data, filters = {}, { hospitals = [] } = {}) {
     ? `<nav class="pager" aria-label="Pages"><span>Tickets ${offset + 1} to ${offset + Math.min(raw.length, PAGE_SIZE)}</span>${prev}${next}</nav>`
     : "";
 
-  const body = filterForm +
-    (data && data.error ? notice(data.error, "danger") : "") +
-    table(cols, rows, { caption: "Support tickets", emptyText: "No tickets match these filters." }) +
-    pager;
-  return page("Support tickets", body, { lede: "Tickets raised by hospital administrators. Urgent first, then the longest without an update." });
+  const title = VIEWS[view].label;
+  const heading = detail ? `<h2 class="list-title">${esc(title)}</h2>` : `<h1 class="list-title" id="page-title" tabindex="-1">${esc(title)}</h1>`;
+  const list = rows.length
+    ? `<ol class="items" aria-label="Tickets">${rows.map((t) => itemHtml(t, meId, String(t.ticket_id) === String(selected), view, now)).join("")}</ol>`
+    : empty("No tickets match these filters.");
+  const side = `<section class="list" aria-label="Ticket list"><header class="list-head">${heading}` +
+    `<p class="lede">${rows.length} ${rows.length === 1 ? "ticket" : "tickets"}, urgent first</p>` +
+    `<details class="filter-box"${chosen ? " open" : ""}><summary>Filter</summary>${filterForm}</details></header>` +
+    (data && data.error ? notice(data.error, "danger") : "") + list + pager + `</section>`;
+  const right = detail || `<section class="detail detail-empty" aria-label="Ticket"><p>Choose a ticket to read and answer it.</p></section>`;
+  return `<div class="split${detail ? " has-detail" : ""}">${side}${right}</div>`;
 }
 
 // ---------- Ticket detail ----------
@@ -152,7 +250,7 @@ export function messageHtml(m) {
   if (m.kind === "status_change") {
     return `<li class="msg-event"><p class="msg-head">${when}</p><p class="body-text">${esc(authorText(m))} changed the status from ${esc(statusLabel(m.from_status))} to ${esc(statusLabel(m.to_status))}.</p></li>`;
   }
-  return `<li${m.author_kind === "geper" ? ' class="msg-geper"' : ""}><p class="msg-head"><strong>${esc(authorText(m))}</strong>${when}</p><p class="body-text">${esc(m.body)}</p></li>`;
+  return `<li class="${m.author_kind === "geper" ? "msg-geper" : "msg-hospital"}"><p class="msg-head"><strong>${esc(authorText(m))}</strong>${when}</p><p class="body-text">${esc(m.body)}</p></li>`;
 }
 
 function ticketPath(t, tail) {
@@ -237,11 +335,78 @@ export function accessHtml(t, { settings = null, users = [], errors = [], error 
     { lede: `${t.reference || ""} from ${t.organisation_name || "a hospital"}`, actions: back });
 }
 
-export function ticketHtml(me, t, { assignees = [], error = "" } = {}) {
+// ---------- Soma ----------
+
+// Soma's help on a ticket: a summary, similar solved tickets and a draft reply from GEPER's approved help notes.
+// `soma` holds what Soma has answered on this ticket so far: { summary, similar, draft } (each optional).
+// Soma never sends anything: a draft goes into the reply box for the person to check and send.
+export function somaResultsHtml(soma = {}) {
+  const out = [];
+  if (soma.summary) {
+    out.push(`<div class="soma-block"><h3>Summary</h3><p class="body-text">${esc(soma.summary.summary)}</p>` +
+      (soma.summary.used_model ? "" : `<p class="small">Soma's model is off, so this is put together from the ticket's own words.</p>`) + `</div>`);
+  }
+  if (soma.similar) {
+    const list = Array.isArray(soma.similar.tickets) ? soma.similar.tickets : [];
+    out.push(`<div class="soma-block"><h3>Similar solved tickets</h3>` + (list.length
+      ? `<ul class="soma-similar">${list.map((s) => `<li><a href="#/tickets/${encodeURIComponent(String(s.ticket_id))}"><code>${esc(s.reference)}</code> ${esc(s.subject)}</a>` +
+        ` <span class="small">${esc(statusLabel(s.status))}${s.same_hospital ? ", same hospital" : ""}</span></li>`).join("")}</ul>`
+      : `<p>No solved ticket looks like this one yet.</p>`) + `</div>`);
+  }
+  if (soma.draft) {
+    const d = soma.draft;
+    if (!d.draft) {
+      out.push(`<div class="soma-block"><h3>Draft reply</h3><p>No approved help note fits this ticket, so Soma drafted nothing. Write the reply yourself, or approve a help note that covers it.</p></div>`);
+    } else {
+      const from = (d.sources || []).map((s) => esc(s.title)).join(", ");
+      out.push(`<div class="soma-block"><h3>Draft reply</h3><p>Soma put a draft in the reply box${from ? `, from the help notes: ${from}` : ""}. Check every line before you send it. Nothing has been sent.</p></div>`);
+    }
+  }
+  return out.join("");
+}
+
+export function somaHtml(me, t, soma = {}) {
+  if (!can(me, "soma_read")) return "";
+  const id = esc(String(t.ticket_id));
+  const draftable = can(me, "soma_draft") && t.status !== "closed";
+  const buttons =
+    `<button type="button" class="btn" data-action="soma-summary" data-id="${id}">Summarise</button>` +
+    `<button type="button" class="btn" data-action="soma-similar" data-id="${id}">Find similar solved tickets</button>` +
+    (draftable ? `<button type="button" class="btn" data-action="soma-draft" data-id="${id}">Draft a reply</button>` : "");
+  return `<section class="soma" aria-labelledby="soma-title"><div class="soma-head"><span class="soma-mark" aria-hidden="true"><i></i><i></i></span>` +
+    `<h2 id="soma-title">Soma</h2><p class="small">Reads this ticket without patient details. It never sends anything.</p></div>` +
+    `<div class="soma-actions">${buttons}</div><div id="soma-results" aria-live="polite">${somaResultsHtml(soma)}</div></section>`;
+}
+
+export function ticketHtml(me, t, { assignees = [], error = "", soma = {} } = {}) {
   const meId = me && me.operator_id;
   const id = String(t.ticket_id);
   const closed = t.status === "closed";
   const messages = Array.isArray(t.messages) ? t.messages : [];
+  const mine = meId && t.assigned_operator_id === meId;
+
+  // Status: a role that cannot close sees Closed only when the ticket already is.
+  const statusChoices = STATUSES.filter((s) => s !== "closed" || can(me, "close") || t.status === "closed");
+  const statusForm = can(me, "status")
+    ? form("status", field("status", "Status", { options: statusChoices.map((s) => [s, STATUS_LABELS[s]]), value: t.status }),
+      { submit: "Change status", data: { id }, className: "inline-form" })
+    : "";
+
+  let assign = "";
+  if (can(me, "assign_any")) {
+    const assigneeOpts = [["", "Nobody"], ...assignees.map((a) => [String(a.operator_id), a.display_name])];
+    if (t.assigned_operator_id && !assignees.some((a) => String(a.operator_id) === String(t.assigned_operator_id))) {
+      assigneeOpts.push([String(t.assigned_operator_id), t.assigned_name || "Current assignee"]);
+    }
+    const extra =
+      (meId && !mine ? `<button type="button" class="btn" data-action="assign-me" data-id="${esc(id)}">Assign to me</button>` : "") +
+      (t.assigned_operator_id ? `<button type="button" class="btn" data-action="unassign" data-id="${esc(id)}">Unassign</button>` : "");
+    assign = form("assign", field("assignee_id", "Assign to", { options: assigneeOpts, value: t.assigned_operator_id || "" }),
+      { submit: "Save assignment", data: { id }, extra, className: "inline-form" });
+  } else if (can(me, "take")) {
+    if (!t.assigned_operator_id) assign = `<button type="button" class="btn" data-action="assign-me" data-id="${esc(id)}">Take this ticket</button>`;
+    else if (mine) assign = `<button type="button" class="btn" data-action="unassign" data-id="${esc(id)}">Give it back</button>`;
+  }
 
   const facts = dl([
     ["Reference", `<code>${esc(t.reference)}</code>`],
@@ -252,47 +417,41 @@ export function ticketHtml(me, t, { assignees = [], error = "" } = {}) {
     ["Raised by", esc(t.created_by_name || "Not recorded")],
     ["Raised", esc(fmtDateTime(t.created_at))],
     ["Last update", esc(fmtDateTime(t.updated_at))],
-    ["Assigned to", esc(t.assigned_operator_id ? (t.assigned_operator_id === meId ? "You" : t.assigned_name || "Another operator") : "Nobody")],
+    ["Assigned to", esc(t.assigned_operator_id ? (mine ? "You" : t.assigned_name || "Another operator") : "Nobody")],
     ["Came in", esc(t.imported_at ? "Offline, by signed file" : "Online")],
   ]);
 
-  const thread = messages.length ? `<ol class="thread">${messages.map(messageHtml).join("")}</ol>` : empty("No replies yet.");
+  const opening = `<li class="msg-hospital"><p class="msg-head"><strong>${esc(t.created_by_name ? `${t.created_by_name}, hospital administrator` : "Hospital administrator")}</strong>` +
+    `<span class="small">${esc(fmtDateTime(t.created_at))}</span></p><p class="body-text">${esc(t.description)}</p></li>`;
+  const thread = `<ol class="thread">${opening}${messages.map(messageHtml).join("")}</ol>` + (messages.length ? "" : `<p class="small thread-none">No replies yet.</p>`);
 
-  const reply = closed
-    ? notice("This ticket is closed. Change its status to reopen it before you reply.", "info")
-    : form("reply",
+  let reply;
+  if (!can(me, "reply")) {
+    reply = notice("You have read-only access. A support agent, lead or admin can reply to this ticket and change it.", "info");
+  } else if (closed) {
+    reply = notice("This ticket is closed. Change its status to reopen it before you reply.", "info");
+  } else {
+    reply = form("reply",
       notice("Your reply goes to the hospital administrator who raised this ticket. Never ask for patient names, MRNs, dates of birth or report contents.", "warn") +
-      field("body", "Reply", { type: "textarea", required: true, maxlength: "10000" }),
+      field("body", "Reply", { type: "textarea", required: true, maxlength: "10000", rows: 5 }),
       { submit: "Send reply", data: { id } });
-
-  const assigneeOpts = [["", "Nobody"], ...assignees.map((a) => [String(a.operator_id), a.display_name])];
-  if (t.assigned_operator_id && !assignees.some((a) => String(a.operator_id) === String(t.assigned_operator_id))) {
-    assigneeOpts.push([String(t.assigned_operator_id), t.assigned_name || "Current assignee"]);
   }
-  const mine = meId && t.assigned_operator_id === meId;
-  const assignExtra =
-    (meId && !mine ? `<button type="button" class="btn" data-action="assign-me" data-id="${esc(id)}">Assign to me</button>` : "") +
-    (t.assigned_operator_id ? `<button type="button" class="btn" data-action="unassign" data-id="${esc(id)}">Unassign</button>` : "");
-  const assign = form("assign",
-    field("assignee_id", "Assign to", { options: assigneeOpts, value: t.assigned_operator_id || "" }),
-    { submit: "Save assignment", data: { id }, extra: assignExtra });
 
-  const statusForm = form("status",
-    field("status", "Status", { options: STATUSES.map((s) => [s, STATUS_LABELS[s]]), value: t.status }),
-    { submit: "Change status", data: { id } });
-
-  const main =
-    section("Description", `<p class="body-text">${esc(t.description)}</p>`) +
+  const back = `<a class="btn back-link" href="#/">Back to the list</a>`;
+  return `<section class="detail" aria-labelledby="page-title">` +
+    `<header class="detail-head">${back}<div class="detail-title"><p class="detail-ref"><code>${esc(t.reference)}</code> ${esc(categoryLabel(t.category))}, from ${esc(t.organisation_name || "a hospital")}</p>` +
+    `<h1 id="page-title" tabindex="-1">${esc(t.subject || "Support ticket")}</h1></div>` +
+    `<div class="detail-controls">${statusForm}${assign}</div></header>` +
+    notice(error, "danger") +
+    `<div class="detail-body"><div class="conversation">` +
+    somaHtml(me, t, soma) +
+    section("Conversation", thread) +
     section("Attachment", attachmentHtml(t)) +
     offlineHtml(t) +
     section("Support access", supportAccessHtml(t)) +
-    section("Thread", thread) +
-    section("Reply to the hospital", reply);
-  const side = section("Details", facts) + section("Assignment", assign) + section("Status", statusForm) + helpNoteHtml(t);
-
-  const back = `<a class="btn" href="#/">Back to tickets</a>`;
-  return page(t.subject || "Support ticket", notice(error, "danger") + `<div class="two-col"><div>${main}</div><div>${side}</div></div>`,
-    { lede: `${t.reference || ""} from ${t.organisation_name || "a hospital"}`, actions: back });
+    (can(me, "help_note") ? helpNoteHtml(t) : "") +
+    `</div><aside class="facts-panel" aria-label="Ticket details">${section("Details", facts)}</aside></div>` +
+    `<div class="reply-dock">${reply}</div></section>`;
 }
 
 // ---------- Offline files ----------
@@ -320,7 +479,7 @@ export function inboxSummary(result) {
 
 // Ticket files from hospitals on their own servers: one a hospital emailed to support@geper.in, and the
 // files hospitals on the approved link delivered by themselves.
-export function filesHtml({ inbox = null, inboxError = "", lastTicket = null } = {}) {
+export function filesHtml({ inbox = null, inboxError = "", lastTicket = null, canImport = true } = {}) {
   const importForm = form("import-file",
     notice("Use this for a ticket file a hospital emailed to support@geper.in. The server checks the hospital's signature before anything is saved.", "info") +
     field("file", "Ticket file", { type: "file", accept: ".json,application/json", hint: "The .json file the hospital exported from its support page." }) +
@@ -342,12 +501,12 @@ export function filesHtml({ inbox = null, inboxError = "", lastTicket = null } =
   else {
     const files = Array.isArray(inbox.files) ? inbox.files : [];
     inboxBody = table(inboxCols, files, { caption: "Files waiting in the link inbox", emptyText: "No files are waiting." }) +
-      (files.length ? `<p><button type="button" class="btn btn-primary" data-action="import-inbox">Import all ${files.length} ${files.length === 1 ? "file" : "files"}</button></p>` : "");
+      (files.length && canImport ? `<p><button type="button" class="btn btn-primary" data-action="import-inbox">Import all ${files.length} ${files.length === 1 ? "file" : "files"}</button></p>` : "");
   }
 
   return page("Offline files",
     opened +
-    section("Import a ticket file", importForm) +
+    (canImport ? section("Import a ticket file", importForm) : notice("You have read-only access, so you can see the inbox but not import files.", "info")) +
     section("Approved link inbox", `<p>Files that hospitals on the approved link sent by themselves. Each one is checked when you import it, and a refused file is set aside.</p>${inboxBody}`),
     { lede: "Tickets from hospitals that run GEPER on their own servers." });
 }

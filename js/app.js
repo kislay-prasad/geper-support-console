@@ -5,11 +5,12 @@ import { createClient, ApiError, signInMessage, LOGIN_PATH, ME_PATH, LOGOUT_PATH
 import { notice } from "./ui.js";
 import * as views from "./views.js";
 
-const state = { me: null, flash: null, returnTo: null, hospitals: new Map(), assignees: null, lastTicket: null };
+const state = { me: null, flash: null, returnTo: null, hospitals: new Map(), assignees: null, lastTicket: null, soma: new Map() };
 const api = createClient({ onUnauthorised: () => toSignIn() });
 
 const $main = () => document.getElementById("main");
 const $nav = () => document.getElementById("nav");
+const $rail = () => document.getElementById("rail");
 
 function mount(html) {
   const el = $main();
@@ -17,7 +18,7 @@ function mount(html) {
   state.flash = null;
   const h = el.querySelector("h1");
   if (h) { h.setAttribute("tabindex", "-1"); h.focus({ preventScroll: false }); }
-  document.title = `${h ? h.textContent : "GEPER"} | GEPER Support`;
+  document.title = `${h ? h.textContent : "Relay"} | Relay`;
 }
 
 function flash(text, tone = "ok") { state.flash = { text, tone }; }
@@ -51,9 +52,13 @@ function values(formEl) {
 
 function renderNav() {
   const nav = $nav();
-  if (!state.me) { nav.innerHTML = ""; nav.hidden = true; return; }
+  const rail = $rail();
+  document.body.classList.toggle("signed-in", Boolean(state.me));
+  if (!state.me) { nav.innerHTML = ""; nav.hidden = true; if (rail) rail.hidden = true; return; }
   nav.hidden = false;
-  nav.innerHTML = views.navHtml(state.me, route().parts[0] || "");
+  if (rail) rail.hidden = false;
+  const { parts, query } = route();
+  nav.innerHTML = views.navHtml(state.me, parts[0] || "", query);
 }
 
 async function loadMe() {
@@ -67,6 +72,7 @@ async function loadMe() {
 }
 
 async function assignees() {
+  if (!views.can(state.me, "assign_any")) return [];
   if (state.assignees) return state.assignees;
   try {
     const r = await api.get("/platform/support/assignees");
@@ -78,28 +84,37 @@ async function assignees() {
   return state.assignees;
 }
 
+async function ticketList(filters) {
+  let data;
+  try {
+    data = await api.get("/platform/support/tickets" + views.queueQuery(filters, state.me.operator_id));
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) throw e;
+    data = { tickets: [], error: msg(e) };
+  }
+  for (const t of (data && data.tickets) || []) if (t.org_id) state.hospitals.set(t.org_id, t.organisation_name || t.org_id);
+  return data;
+}
+
 // ---------- Screens ----------
 
 const screens = {
   async signin() { mount(views.signInHtml()); },
 
   async queue(_parts, query) {
-    let data;
-    try {
-      data = await api.get("/platform/support/tickets" + views.queueQuery(query, state.me.operator_id));
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 401) throw e;
-      data = { tickets: [], error: msg(e) };
-    }
-    for (const t of (data && data.tickets) || []) if (t.org_id) state.hospitals.set(t.org_id, t.organisation_name || t.org_id);
-    mount(views.queueHtml(state.me, data, query, { hospitals: [...state.hospitals.entries()] }));
+    const filters = views.filtersFor(query);
+    const data = await ticketList(filters);
+    mount(views.queueHtml(state.me, data, filters, { hospitals: [...state.hospitals.entries()] }));
   },
 
-  async tickets(parts) {
+  // One ticket, beside the list it was opened from (on a narrow screen the ticket alone).
+  async tickets(parts, query) {
     if (!parts[1]) return go("#/");
     const id = encodeURIComponent(parts[1]);
-    const [ticket, list] = await Promise.all([api.get(`/platform/support/tickets/${id}`), assignees()]);
-    mount(views.ticketHtml(state.me, ticket, { assignees: list }));
+    const filters = views.filtersFor(query);
+    const [ticket, people, data] = await Promise.all([api.get(`/platform/support/tickets/${id}`), assignees(), ticketList(filters)]);
+    const detail = views.ticketHtml(state.me, ticket, { assignees: people, soma: state.soma.get(String(ticket.ticket_id)) || {} });
+    mount(views.queueHtml(state.me, data, filters, { hospitals: [...state.hospitals.entries()], selected: ticket.ticket_id, detail }));
   },
 
   async access(parts) {
@@ -129,7 +144,7 @@ const screens = {
       inboxError = msg(e);
     }
     const lastTicket = state.lastTicket; state.lastTicket = null;
-    mount(views.filesHtml({ inbox, inboxError, lastTicket }));
+    mount(views.filesHtml({ inbox, inboxError, lastTicket, canImport: views.can(state.me, "import") }));
   },
 };
 
@@ -172,8 +187,9 @@ const handlers = {
     const back = state.returnTo; state.returnTo = null;
     go(back || "#/");
   },
-  "queue-filter"(v) {
+  "queue-filter"(v, d) {
     const q = new URLSearchParams();
+    if (d.view && d.view !== "all") q.set("view", d.view);
     for (const k of ["status", "org_id", "assigned"]) if (v[k]) q.set(k, v[k]);
     const s = q.toString();
     go("#/" + (s ? `?${s}` : ""));
@@ -214,7 +230,7 @@ const handlers = {
 const actions = {
   async "sign-out"() {
     try { await api.post(LOGOUT_PATH); } catch { /* the session may already be gone */ }
-    state.me = null; state.assignees = null; state.hospitals = new Map();
+    state.me = null; state.assignees = null; state.hospitals = new Map(); state.soma = new Map();
     renderNav();
     flash("You are signed out.", "info");
     go("#/signin");
@@ -229,12 +245,32 @@ const actions = {
     flash("Ticket unassigned.");
     render();
   },
+  "soma-summary"(d) { return soma(d.id, "summary", () => api.post(`/platform/support/tickets/${encodeURIComponent(d.id)}/soma/summary`)); },
+  "soma-similar"(d) { return soma(d.id, "similar", () => api.get(`/platform/support/tickets/${encodeURIComponent(d.id)}/soma/similar`)); },
+  async "soma-draft"(d) {
+    const out = await soma(d.id, "draft", () => api.post(`/platform/support/tickets/${encodeURIComponent(d.id)}/soma/reply-draft`));
+    const box = document.getElementById("f-body");
+    if (box && out && out.draft) {
+      box.value = box.value.trim() ? `${box.value.trim()}\n\n${out.draft}` : out.draft;
+      box.focus();
+    }
+  },
   async "import-inbox"() {
     const result = await api.post("/platform/support/inbox/import");
     flash(views.inboxSummary(result), result && result.refused ? "warn" : "ok");
     render();
   },
 };
+
+// Ask Soma about one ticket and show the answer in the ticket's Soma panel. Nothing is sent to the hospital.
+async function soma(id, key, ask) {
+  const out = await ask();
+  const kept = { ...(state.soma.get(String(id)) || {}), [key]: out };
+  state.soma.set(String(id), kept);
+  const box = document.getElementById("soma-results");
+  if (box) box.innerHTML = views.somaResultsHtml(kept);
+  return out;
+}
 
 function showError(target, e) {
   const html = notice(msg(e), "danger").replace('<p class="', '<p class="form-error ');
@@ -268,7 +304,9 @@ document.addEventListener("click", async (ev) => {
   ev.preventDefault();
   busy(b, true);
   try { await a({ ...b.dataset }); }
-  catch (e) { if (!(e instanceof ApiError && e.status === 401)) showError($main(), e); }
+  catch (e) {
+    if (!(e instanceof ApiError && e.status === 401)) showError(b.closest("section") || $main(), e);
+  }
   finally { if (document.body.contains(b)) busy(b, false); }
 });
 

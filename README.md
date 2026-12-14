@@ -1,6 +1,6 @@
-# GEPER support console
+# Relay, GEPER's support console
 
-The web app GEPER's own support staff use to work the support tickets that hospital administrators raise. Plain HTML, CSS and JavaScript modules: no build step and no dependencies.
+Relay ("Hospitals ask. GEPER answers.") is the web app GEPER's own support staff use to work the support tickets that hospital administrators raise. Plain HTML, CSS and JavaScript modules: no build step and no dependencies.
 
 The backend is not here. Every route this console calls is served by GEPER's platform plane (`clinical.platform_app:app`, the `clinical-platform` service in GEPER's `docker-compose.clinical.yml`, profile `platform`), in the GEPER repository. This repository holds only the console.
 
@@ -10,13 +10,30 @@ GEPER platform operators only, never hospital staff. Operators sign in with thei
 
 ## Screens
 
-Hash routes, so a link to a ticket can be shared between operators:
+Hash routes, so a link to a ticket can be shared between colleagues. A navy rail on the left holds the ticket lists; the list and the open ticket sit side by side. On a narrow screen the rail becomes a bar at the top and the list and the ticket take turns.
 
 * `#/signin`: sign in.
-* `#/` the queue, with `status`, `org_id`, `assigned` and `offset` in the query. Urgent first, then the ticket waiting longest. Tickets that came in by offline file are marked.
-* `#/tickets/{ticket_id}`: one ticket. Description, attachment, thread, reply, assignment, status. For an offline ticket, the signed reply file to email back. For a resolved or closed ticket, a draft help note for Soma.
+* `#/` the ticket list. `view=mine|unassigned|waiting` picks one of the lists in the rail (none = all tickets); `status`, `org_id`, `assigned` and `offset` filter further. Urgent first, then the ticket waiting longest. Tickets that came in by offline file are marked.
+* `#/tickets/{ticket_id}`: one ticket beside its list. Status and assignment at the top, Soma, the conversation, attachment, support access and details, and the reply box docked at the bottom. For an offline ticket, the signed reply file to email back. For a resolved or closed ticket, a draft help note for Soma.
 * `#/access/{ticket_id}`: the hospital's settings, users and errors, while the hospital's grant is live.
 * `#/files`: offline hospitals. Import a ticket file a hospital emailed to support@geper.in (choose the file or paste it), and import the files waiting in the approved link inbox.
+
+## Support roles
+
+The console shows each person only what their role can do. GEPER checks every request again with the person's own session, so this is a convenience and never the authority.
+
+| Role | Can |
+| --- | --- |
+| Support admin | Everything a lead can, and run the team. |
+| Support lead | Work tickets, assign them to anyone, close them. |
+| Support agent | Reply, change status (not to Closed), take a free ticket or give back their own, import offline files, use Soma. |
+| Viewer | Read tickets, the lists and Soma's summary and similar tickets. No replies, no changes. |
+
+The role comes from `GET /platform/auth/me` (`role`, or a `roles` list). Today GEPER's platform has `operator_admin` (shown as Support admin) and `operator` (shown as Support agent); any role the console does not know is treated as a Viewer. The names `support_admin`, `support_lead`, `support_agent` and `support_viewer` must match what GEPER's support roles change returns.
+
+## Soma
+
+On each ticket Soma can summarise it, find similar solved tickets, and draft a reply from GEPER's approved help notes. The draft goes into the reply box for the person to check and send; Soma never sends anything. GEPER takes anything that looks like patient data out of the ticket before its model sees it. The routes are `POST /platform/support/tickets/{id}/soma/summary`, `GET .../soma/similar` and `POST .../soma/reply-draft` in GEPER.
 
 ## How it is served
 
@@ -31,7 +48,7 @@ A release is a git tag of this repository. Deploy by copying the files of the ta
 
 ## Files
 
-* `index.html`, `support.css`, `favicon.svg`: the page shell.
+* `index.html`, `support.css`, `favicon.svg`, `img/geper-mark.png`: the page shell and the GEPER mark.
 * `js/app.js`: router, data loading and form handling (the only module that touches the DOM).
 * `js/api.js`: same-origin client for `/platform/`, and the plain sentence for each error code.
 * `js/views.js`: every screen as a pure function, plus queue sorting and filtering.
