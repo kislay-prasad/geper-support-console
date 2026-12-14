@@ -13,6 +13,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const h1s = (html) => (html.match(/<h1[\s>]/g) || []).length;
 const me = { operator_id: "op-1", email: "a@geper.test", display_name: "Asha", role: "operator" };
+const lead = { ...me, role: "support_lead" };
+const viewer = { ...me, role: "support_viewer" };
 
 function ticket(extra = {}) {
   return {
@@ -45,9 +47,15 @@ test("every screen escapes server text", () => {
       { message_id: "m1", kind: "reply", body: evil, author_kind: "hospital", author_name: evil, created_at: "2026-12-01T11:00:00Z" },
       { message_id: "m2", kind: "status_change", from_status: evil, to_status: evil, author_kind: "geper", author_name: evil, created_at: "2026-12-01T12:00:00Z" },
     ],
-  }), { assignees: [{ operator_id: evil, display_name: evil }], error: evil });
+  }), { assignees: [{ operator_id: evil, display_name: evil }], error: evil, soma: {
+    summary: { summary: evil, used_model: false },
+    similar: { tickets: [{ ticket_id: evil, reference: evil, subject: evil, status: evil, same_hospital: true }] },
+    draft: { draft: evil, sources: [{ title: evil, heading: evil, file: evil }], used_model: true },
+  } });
   assert.ok(!d.includes("<img"), "ticket must escape");
-  assert.ok(!views.signInHtml({ email: evil, error: evil }).includes("<img"));
+  const dl = views.ticketHtml(lead, detail({ subject: evil, assigned_operator_id: "op-2", assigned_name: evil }), { assignees: [{ operator_id: evil, display_name: evil }] });
+  assert.ok(!dl.includes("<img"), "ticket controls must escape");
+  assert.ok(!views.signInHtml({ email: evil, error: evil }).includes("<img src=x"));
   assert.ok(!views.errorHtml(evil).includes("<img"));
   assert.ok(!views.notFoundHtml(evil).includes("<img"));
   const files = views.filesHtml({ inbox: { files: [{ name: evil, org_id: evil, organisation_name: evil, reference: evil, subject: evil, issued_at: evil }] }, lastTicket: { ticket_id: evil, reference: evil } });
@@ -143,19 +151,42 @@ test("the pager shows Next only when the server returned more than a page", () =
   const html = views.queueHtml(me, { tickets: many }, { status: "open" });
   assert.match(html, />Next</);
   assert.doesNotMatch(html, />Previous</);
-  assert.equal((html.match(/<tr>/g) || []).length, views.PAGE_SIZE + 1, "a header row and one page of rows");
+  assert.equal((html.match(/class="item item-/g) || []).length, views.PAGE_SIZE, "one page of tickets");
   const second = views.queueHtml(me, { tickets: many.slice(0, 3) }, { offset: "50" });
   assert.match(second, />Previous</);
   assert.doesNotMatch(second, />Next</);
   assert.equal(views.queueHtml(me, { tickets: [ticket()] }, {}).includes('class="pager"'), false);
 });
 
-test("the queue shows the columns and who a ticket is assigned to", () => {
-  const html = views.queueHtml(me, { tickets: [ticket({ assigned_operator_id: "op-1", assigned_name: "Asha" }), ticket({ ticket_id: "t2", assigned_operator_id: "op-9", assigned_name: "Ravi" })] }, {});
-  for (const c of ["Reference", "Hospital", "Subject", "Priority", "Status", "Assigned", "Updated"]) assert.match(html, new RegExp(`<th scope="col">${c}</th>`));
-  assert.match(html, /<td>You<\/td>/);
-  assert.match(html, /<td>Ravi<\/td>/);
+test("the queue lists each ticket with its hospital, subject, reference and who has it", () => {
+  const html = views.queueHtml(me, { tickets: [ticket({ assigned_operator_id: "op-1", assigned_name: "Asha" }), ticket({ ticket_id: "t2", reference: "GS-2", assigned_operator_id: "op-9", assigned_name: "Ravi", priority: "urgent" })] }, {}, { now: Date.parse("2026-12-02T12:00:00Z") });
+  assert.match(html, /<span class="item-org">City Hospital<\/span>/);
+  assert.match(html, /<span class="item-subject">Cannot sign in/);
+  assert.match(html, /<code>GS-11111111<\/code> You /);
+  assert.match(html, /<code>GS-2<\/code> Ravi /);
+  assert.match(html, /class="item item-urgent"/);
+  assert.match(html, /2 h ago/);
+  assert.match(html, /<h1 class="list-title"/);
   assert.match(views.queueHtml(me, { tickets: [] }, {}), /No tickets match these filters/);
+});
+
+test("with a ticket open, the list sits beside it, marks it, and gives the page's h1 to the ticket", () => {
+  const detailHtml = views.ticketHtml(me, detail());
+  const html = views.queueHtml(me, { tickets: [ticket()] }, { view: "mine" }, { selected: "11111111-2222-3333-4444-555555555555", detail: detailHtml });
+  assert.equal(h1s(html), 1);
+  assert.match(html, /<h2 class="list-title">Mine<\/h2>/);
+  assert.match(html, /class="split has-detail"/);
+  assert.match(html, /href="#\/tickets\/11111111-2222-3333-4444-555555555555\?view=mine" aria-current="true"/);
+});
+
+test("each list is a set of filters, and chosen filters add to it", () => {
+  assert.deepEqual(views.filtersFor({}), { status: "", org_id: "", assigned: "", offset: "", view: "all" });
+  assert.equal(views.filtersFor({ view: "mine" }).assigned, "me");
+  assert.equal(views.filtersFor({ view: "unassigned" }).assigned, "unassigned");
+  assert.equal(views.filtersFor({ view: "waiting" }).status, "waiting_on_hospital");
+  assert.equal(views.filtersFor({ view: "mine", org_id: "org-a" }).org_id, "org-a");
+  assert.equal(views.filtersFor({ view: "nonsense" }).view, "all");
+  assert.match(views.queueQuery(views.filtersFor({ view: "mine" }), "op-1"), /assigned_to=op-1/);
 });
 
 test("the queue marks tickets that came in by offline file", () => {
@@ -165,7 +196,7 @@ test("the queue marks tickets that came in by offline file", () => {
 });
 
 test("the ticket screen has the reply warning, assignment and status controls", () => {
-  const html = views.ticketHtml(me, detail({ assigned_operator_id: "op-2", assigned_name: "Ravi" }), { assignees: [{ operator_id: "op-1", display_name: "Asha" }, { operator_id: "op-2", display_name: "Ravi" }] });
+  const html = views.ticketHtml(lead, detail({ assigned_operator_id: "op-2", assigned_name: "Ravi" }), { assignees: [{ operator_id: "op-1", display_name: "Asha" }, { operator_id: "op-2", display_name: "Ravi" }] });
   assert.match(html, /goes to the hospital administrator/);
   assert.match(html, /Never ask for patient names/);
   assert.match(html, /data-form="reply"/);
@@ -174,10 +205,67 @@ test("the ticket screen has the reply warning, assignment and status controls", 
   assert.match(html, /<option value="op-2" selected>Ravi<\/option>/);
   assert.match(html, /<option value="waiting_on_hospital">Waiting on the hospital<\/option>/);
   assert.match(html, /<option value="open" selected>Open<\/option>/);
-  const mine = views.ticketHtml(me, detail({ assigned_operator_id: "op-1", assigned_name: "Asha" }), { assignees: [] });
+  assert.match(html, /<option value="closed">Closed<\/option>/);
+  const mine = views.ticketHtml(lead, detail({ assigned_operator_id: "op-1", assigned_name: "Asha" }), { assignees: [] });
   assert.doesNotMatch(mine, /data-action="assign-me"/);
-  const none = views.ticketHtml(me, detail(), { assignees: [] });
+  const none = views.ticketHtml(lead, detail(), { assignees: [] });
   assert.doesNotMatch(none, /data-action="unassign"/);
+});
+
+test("the four support roles: what each one sees on a ticket", () => {
+  assert.equal(views.supportRole({ role: "operator_admin" }), "support_admin");
+  assert.equal(views.supportRole({ role: "operator" }), "support_agent");
+  assert.equal(views.supportRole({ role: "support_lead" }), "support_lead");
+  assert.equal(views.supportRole({ roles: ["support_viewer"] }), "support_viewer");
+  assert.equal(views.supportRole({ roles: ["support_agent", "support_lead"] }), "support_lead");
+  assert.equal(views.supportRole({ role: "something_new" }), "support_viewer", "an unknown role is read only");
+  assert.equal(views.supportRole(null), "support_viewer");
+
+  // An agent works tickets: reply, status but not Closed, take a free ticket or give back their own; no assigning others.
+  const agentFree = views.ticketHtml(me, detail(), { assignees: [{ operator_id: "op-2", display_name: "Ravi" }] });
+  assert.match(agentFree, /data-form="reply"/);
+  assert.match(agentFree, /data-form="status"/);
+  assert.doesNotMatch(agentFree, /<option value="closed">/);
+  assert.match(agentFree, /data-action="assign-me"[^>]*>Take this ticket/);
+  assert.doesNotMatch(agentFree, /data-form="assign"/);
+  assert.match(views.ticketHtml(me, detail({ assigned_operator_id: "op-1" })), />Give it back</);
+  const othersTicket = views.ticketHtml(me, detail({ assigned_operator_id: "op-2", assigned_name: "Ravi" }));
+  assert.doesNotMatch(othersTicket, /data-action="(assign-me|unassign)"/);
+
+  // A viewer reads only: no reply, no status, no assignment, no draft reply, no help note.
+  const v = views.ticketHtml(viewer, detail({ status: "resolved" }), { assignees: [] });
+  assert.doesNotMatch(v, /data-form="(reply|status|assign)"/);
+  assert.doesNotMatch(v, /data-action="(assign-me|unassign|soma-draft)"/);
+  assert.match(v, /read-only access/);
+  assert.match(v, /data-action="soma-summary"/);
+  assert.doesNotMatch(v, /help-note-draft/);
+  assert.match(views.navHtml(viewer, ""), /Viewer/);
+  assert.match(views.navHtml(lead, ""), /Support lead/);
+
+  // Offline files: a viewer sees the inbox but cannot import.
+  const files = views.filesHtml({ inbox: { files: [{ name: "a.json", org_id: "o", reference: "GS-1" }] }, canImport: false });
+  assert.doesNotMatch(files, /data-form="import-file"|data-action="import-inbox"/);
+  assert.match(files, /read-only access/);
+});
+
+test("Soma on a ticket: summary, similar tickets and a draft that is never sent", () => {
+  const html = views.ticketHtml(me, detail());
+  for (const a of ["soma-summary", "soma-similar", "soma-draft"]) assert.match(html, new RegExp(`data-action="${a}"`));
+  assert.match(html, /It never sends anything/);
+  assert.doesNotMatch(views.ticketHtml(me, detail({ status: "closed" })), /data-action="soma-draft"/);
+  const r = views.somaResultsHtml({
+    summary: { summary: "The hospital needs two accounts unlocked.", used_model: false },
+    similar: { tickets: [{ ticket_id: "t7", reference: "GS-7", subject: "Locked out", status: "resolved", same_hospital: true }] },
+    draft: { draft: "Unlock them from Staff.", sources: [{ title: "Password resets", heading: "Locked out", file: "p.md" }], used_model: true },
+  });
+  assert.match(r, /two accounts unlocked/);
+  assert.match(r, /model is off/);
+  assert.match(r, /href="#\/tickets\/t7"><code>GS-7<\/code> Locked out<\/a> <span class="small">Resolved, same hospital/);
+  assert.match(r, /from the help notes: Password resets/);
+  assert.match(r, /Nothing has been sent/);
+  assert.match(views.somaResultsHtml({ draft: { draft: null, sources: [], used_model: false, reason: "no_approved_help_note" } }), /No approved help note fits/);
+  assert.match(views.somaResultsHtml({ similar: { tickets: [] } }), /No solved ticket looks like this one/);
+  assert.equal(views.somaResultsHtml({}), "");
 });
 
 test("a closed ticket offers no reply form", () => {
@@ -333,6 +421,7 @@ test("the console only calls platform routes that GEPER serves", () => {
     /^\/platform\/support\/(tickets|assignees|import|inbox|inbox\/import)$/,
     /^\/platform\/support\/tickets\/\$\{[^}]+\}$/,
     /^\/platform\/support\/tickets\/\$\{[^}]+\}\/(attachment|assignment|replies|status|reply-file|help-note-draft)$/,
+    /^\/platform\/support\/tickets\/\$\{[^}]+\}\/soma\/(summary|similar|reply-draft)$/,
     /^\/platform\/support\/tickets\/\$\{[^}]+\}\/access$/,
   ];
   const source = ["js/app.js", "js/api.js"].map((f) => readFileSync(join(root, f), "utf8")).join("\n");
