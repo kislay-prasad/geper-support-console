@@ -4,8 +4,10 @@
 import { createClient, ApiError, signInMessage, LOGIN_PATH, ME_PATH, LOGOUT_PATH, MAX_TICKET_FILE_BYTES } from "./api.js";
 import { notice } from "./ui.js";
 import * as views from "./views.js";
+import * as desk from "./desk.js";
 
-const state = { me: null, flash: null, returnTo: null, hospitals: new Map(), assignees: null, lastTicket: null, soma: new Map() };
+// `issued` holds a one-time secret (an activation code or an invitation token) for the next render only, then it is dropped.
+const state = { me: null, flash: null, returnTo: null, hospitals: new Map(), assignees: null, lastTicket: null, soma: new Map(), issued: null };
 const api = createClient({ onUnauthorised: () => toSignIn() });
 
 const $main = () => document.getElementById("main");
@@ -40,6 +42,12 @@ function toSignIn() {
   if (r && !r.startsWith("#/signin")) state.returnTo = r;
   renderNav();
   go("#/signin");
+}
+
+function qsOf(params) {
+  const parts = Object.entries(params).filter(([, v]) => v !== "" && v !== undefined && v !== null)
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+  return parts.length ? `?${parts.join("&")}` : "";
 }
 
 function msg(e) { return e instanceof ApiError ? e.message : "Something went wrong. Try again."; }
@@ -112,8 +120,15 @@ const screens = {
     if (!parts[1]) return go("#/");
     const id = encodeURIComponent(parts[1]);
     const filters = views.filtersFor(query);
-    const [ticket, people, data] = await Promise.all([api.get(`/platform/support/tickets/${id}`), assignees(), ticketList(filters)]);
-    const detail = views.ticketHtml(state.me, ticket, { assignees: people, soma: state.soma.get(String(ticket.ticket_id)) || {} });
+    const notesP = views.can(state.me, "note_read")
+      ? api.get(`/platform/support/tickets/${id}/notes`).then((r) => ({ notes: (r && r.notes) || [] }))
+        .catch((e) => { if (e instanceof ApiError && e.status === 401) throw e; return { notes: null, error: msg(e) }; })
+      : Promise.resolve({ notes: null });
+    const [ticket, people, data, notes] = await Promise.all([api.get(`/platform/support/tickets/${id}`), assignees(), ticketList(filters), notesP]);
+    // the queue's row carries the response-time state; the ticket view does not
+    const row = ((data && data.tickets) || []).find((r) => String(r.ticket_id) === String(ticket.ticket_id));
+    if (row && row.sla && !ticket.sla) ticket.sla = row.sla;
+    const detail = views.ticketHtml(state.me, ticket, { assignees: people, soma: state.soma.get(String(ticket.ticket_id)) || {}, notes: notes.notes, notesError: notes.error || "" });
     mount(views.queueHtml(state.me, data, filters, { hospitals: [...state.hospitals.entries()], selected: ticket.ticket_id, detail }));
   },
 
@@ -127,11 +142,51 @@ const screens = {
     const [settings, users, errors] = await Promise.all([soft(`${base}/settings`), soft(`${base}/users`), soft(`${base}/errors?days=7&limit=100`)]);
     const failed = [settings, users, errors].find((r) => r && r.failed);
     mount(views.accessHtml(ticket, {
+      me: state.me,
       settings: settings && !settings.failed ? settings : null,
       users: (users && users.users) || [],
       errors: (errors && errors.errors) || [],
       error: failed ? failed.failed : "",
     }));
+  },
+
+  async metrics(_parts, query) {
+    const days = desk.METRIC_DAYS.includes(Number(query.days)) ? Number(query.days) : 30;
+    try {
+      mount(desk.metricsHtml(await api.get(`/platform/support/metrics?days=${days}`), { days }));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) throw e;
+      mount(desk.metricsHtml(null, { days, error: msg(e) }));
+    }
+  },
+
+  async "help-notes"() {
+    mount(desk.helpNotesHtml(await api.get("/platform/support/help-notes")));
+  },
+
+  async team(parts) {
+    const people = await api.get("/platform/operators");
+    if (!parts[1]) return mount(desk.teamHtml(state.me, people));
+    const o = (people || []).find((x) => String(x.operator_id) === parts[1]);
+    if (!o) return mount(views.notFoundHtml("That team member was not found."));
+    const issued = state.issued && state.issued.operator_id === o.operator_id ? state.issued : null;
+    state.issued = null;
+    mount(desk.operatorHtml(state.me, o, { issued }));
+  },
+
+  async hospitals(parts, query) {
+    if (!parts[1]) {
+      const q = (query.q || "").slice(0, 100);
+      const status = ["pending", "active", "suspended"].includes(query.status) ? query.status : "";
+      const data = await api.get("/platform/organisations" + qsOf({ q, status, limit: 200 }));
+      return mount(desk.hospitalsHtml(state.me, data, { q, status }));
+    }
+    if (parts[1] === "new") return mount(desk.newHospitalHtml());
+    const org = encodeURIComponent(parts[1]);
+    const [o, invitations] = await Promise.all([api.get(`/platform/organisations/${org}`), api.get(`/platform/organisations/${org}/initial-administrator-invitations`)]);
+    const issued = state.issued && state.issued.org_id === o.org_id ? state.issued : null;
+    state.issued = null;
+    mount(desk.hospitalHtml(state.me, o, { invitations: invitations || [], issued }));
   },
 
   async files() {
@@ -190,9 +245,100 @@ const handlers = {
   "queue-filter"(v, d) {
     const q = new URLSearchParams();
     if (d.view && d.view !== "all") q.set("view", d.view);
-    for (const k of ["status", "org_id", "assigned"]) if (v[k]) q.set(k, v[k]);
+    for (const k of ["status", "org_id", "assigned", "sla", "q"]) if (v[k]) q.set(k, v[k]);
     const s = q.toString();
     go("#/" + (s ? `?${s}` : ""));
+  },
+  "queue-search"(v, d) {
+    const { query } = route();
+    const q = new URLSearchParams();
+    if (d.view && d.view !== "all") q.set("view", d.view);
+    for (const k of ["status", "org_id", "assigned", "sla"]) if (query[k]) q.set(k, query[k]);
+    if (v.q) q.set("q", String(v.q).slice(0, 200));
+    const s = q.toString();
+    go("#/" + (s ? `?${s}` : ""));
+  },
+  async note(v, d) {
+    if (!v.body) throw new ApiError(422, "invalid_support_note", "Write a note before you add it.");
+    await api.post(`/platform/support/tickets/${encodeURIComponent(d.id)}/notes`, { body: v.body });
+    flash("Note added. Only GEPER's support team sees it.");
+    render();
+  },
+  async "fix-unlock"(v, d) { return fix(d.id, "unlock", { staff_account_id: v.staff_account_id, totp_code: v.totp_code }); },
+  async "fix-reset"(v, d) { return fix(d.id, "reset-sign-in", { staff_account_id: v.staff_account_id, totp_code: v.totp_code }); },
+  async "fix-setting"(v, d) { return fix(d.id, "setting", { setting: v.setting, value: v.value || null, totp_code: v.totp_code }); },
+
+  async "operator-propose"(v) {
+    const r = await api.post("/platform/operators", { email: v.email, display_name: v.display_name, role: v.role, totp_code: v.totp_code });
+    flash(`Proposed ${v.display_name}. A different support admin approves them next.`);
+    go(`#/team/${encodeURIComponent(String(r.operator_id))}`);
+  },
+  async "operator-approve"(v, d) {
+    await api.post(`/platform/operators/${encodeURIComponent(d.id)}/approval`, { totp_code: v.totp_code });
+    flash("Approved. Make their activation code next.");
+    render();
+  },
+  async "operator-code"(v, d) {
+    state.issued = await api.post(`/platform/operators/${encodeURIComponent(d.id)}/activation-code`, { totp_code: v.totp_code });
+    render();
+  },
+  async "operator-disabled"(v, d) {
+    const off = v.disabled === "true";
+    const r = await api.post(`/platform/operators/${encodeURIComponent(d.id)}/disabled`, { disabled: off, reason: v.reason, totp_code: v.totp_code });
+    flash(off ? `Disabled. ${Number(r && r.sessions_terminated) || 0} sessions ended.` : "Enabled again.");
+    render();
+  },
+  async "mfa-request"(v, d) {
+    await api.post(`/platform/operators/${encodeURIComponent(d.id)}/mfa-recovery/request`, { method: v.method, reference: v.reference, verified_by: v.verified_by, totp_code: v.totp_code });
+    flash("Identity check recorded. A different support admin approves it next.");
+    render();
+  },
+  async "mfa-approve"(v, d) {
+    state.issued = await api.post(`/platform/operators/${encodeURIComponent(d.id)}/mfa-recovery/approval`, { method: v.method, reference: v.reference, verified_by: v.verified_by, totp_code: v.totp_code });
+    render();
+  },
+
+  "hospital-filter"(v) { go("#/hospitals" + qsOf({ q: v.q || "", status: v.status || "" })); },
+  async "hospital-new"(v) {
+    const body = { name: v.name, ...desk.profileBody(v) };
+    if (v.org_code) body.org_code = v.org_code;
+    const o = await api.post("/platform/organisations", body);
+    flash(`Added ${o.name}. Invite its first administrator next.`);
+    go(`#/hospitals/${encodeURIComponent(String(o.org_id))}`);
+  },
+  async "hospital-edit"(v, d) {
+    await api.patch(`/platform/organisations/${encodeURIComponent(d.org)}`, { name: v.name, ...desk.profileBody(v, { editing: true }), expected_updated_at: v.expected_updated_at });
+    flash("Details saved.");
+    render();
+  },
+  async invite(v, d) {
+    const hours = parseInt(v.expires_in_hours, 10);
+    const r = await api.post(`/platform/organisations/${encodeURIComponent(d.org)}/initial-administrator-invitations`,
+      { email: v.email, totp_code: v.totp_code, ...(hours ? { expires_in_hours: hours } : {}) });
+    state.issued = { ...r, org_id: d.org, email: v.email };
+    render();
+  },
+  async "invite-resend"(v, d) {
+    const hours = parseInt(v.expires_in_hours, 10);
+    const r = await api.post(`/platform/organisations/${encodeURIComponent(d.org)}/initial-administrator-invitations/${encodeURIComponent(d.id)}/resend`,
+      { totp_code: v.totp_code, ...(hours ? { expires_in_hours: hours } : {}) });
+    state.issued = { ...r, org_id: d.org };
+    render();
+  },
+  async "hospital-suspend"(v, d) {
+    const r = await api.post(`/platform/organisations/${encodeURIComponent(d.org)}/suspension`, { reason: v.reason, totp_code: v.totp_code });
+    flash(`Suspended. ${Number(r && r.sessions_terminated) || 0} sessions ended.`, "warn");
+    render();
+  },
+  async "hospital-reactivation-request"(v, d) {
+    await api.post(`/platform/organisations/${encodeURIComponent(d.org)}/reactivation-requests`, { reason: v.reason, totp_code: v.totp_code });
+    flash("Reactivation requested. A different team member reactivates within 72 hours.");
+    render();
+  },
+  async "hospital-reactivate"(v, d) {
+    await api.post(`/platform/organisations/${encodeURIComponent(d.org)}/reactivation`, { reason: v.reason, totp_code: v.totp_code });
+    flash("Reactivated.");
+    render();
   },
   async reply(v, d) {
     if (!v.body) throw new ApiError(422, "invalid_support_reply", "Write a reply before you send it.");
@@ -255,12 +401,25 @@ const actions = {
       box.focus();
     }
   },
+  async "invite-revoke"(d) {
+    await api.post(`/platform/organisations/${encodeURIComponent(d.org)}/initial-administrator-invitations/${encodeURIComponent(d.id)}/revocation`);
+    flash("Invitation revoked. Its token no longer works.");
+    render();
+  },
   async "import-inbox"() {
     const result = await api.post("/platform/support/inbox/import");
     flash(views.inboxSummary(result), result && result.refused ? "warn" : "ok");
     render();
   },
 };
+
+// One safe fix under the hospital's "read and fix" grant. GEPER checks the grant, the role and the fresh code again.
+async function fix(id, kind, body) {
+  if (!body.totp_code) throw new ApiError(422, "step_up_failed", "Enter a fresh authenticator code.");
+  const r = await api.post(`/platform/support/tickets/${encodeURIComponent(id)}/actions/${kind}`, body);
+  flash(views.fixSummary(r));
+  render();
+}
 
 // Ask Soma about one ticket and show the answer in the ticket's Soma panel. Nothing is sent to the hospital.
 async function soma(id, key, ask) {

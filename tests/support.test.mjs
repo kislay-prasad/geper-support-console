@@ -180,7 +180,9 @@ test("with a ticket open, the list sits beside it, marks it, and gives the page'
 });
 
 test("each list is a set of filters, and chosen filters add to it", () => {
-  assert.deepEqual(views.filtersFor({}), { status: "", org_id: "", assigned: "", offset: "", view: "all" });
+  assert.deepEqual(views.filtersFor({}), { status: "", org_id: "", assigned: "", sla: "", q: "", offset: "", view: "all" });
+  assert.equal(views.filtersFor({ view: "late" }).sla, "at_risk");
+  assert.equal(views.filtersFor({ sla: "sideways" }).sla, "");
   assert.equal(views.filtersFor({ view: "mine" }).assigned, "me");
   assert.equal(views.filtersFor({ view: "unassigned" }).assigned, "unassigned");
   assert.equal(views.filtersFor({ view: "waiting" }).status, "waiting_on_hospital");
@@ -432,7 +434,15 @@ test("the console only calls platform routes that GEPER serves", () => {
   // The /platform/support routes in GEPER's clinical/platform_endpoints.py, plus the operator sign-in routes.
   const served = [
     /^\/platform\/auth\/(login|me|logout)$/,
-    /^\/platform\/support\/(tickets|assignees|import|inbox|inbox\/import)$/,
+    /^\/platform\/support\/(tickets|assignees|import|inbox|inbox\/import|metrics|help-notes)$/,
+    /^\/platform\/support\/tickets\/\$\{[^}]+\}\/notes$/,
+    /^\/platform\/support\/tickets\/\$\{[^}]+\}\/actions\/\$\{kind\}$/,
+    /^\/platform\/operators$/,
+    /^\/platform\/operators\/\$\{[^}]+\}\/(approval|activation-code|disabled|mfa-recovery\/request|mfa-recovery\/approval)$/,
+    /^\/platform\/organisations$/,
+    /^\/platform\/organisations\/\$\{[^}]+\}$/,
+    /^\/platform\/organisations\/\$\{[^}]+\}\/(suspension|reactivation-requests|reactivation|initial-administrator-invitations)$/,
+    /^\/platform\/organisations\/\$\{[^}]+\}\/initial-administrator-invitations\/\$\{[^}]+\}\/(revocation|resend)$/,
     /^\/platform\/support\/tickets\/\$\{[^}]+\}$/,
     /^\/platform\/support\/tickets\/\$\{[^}]+\}\/(attachment|assignment|replies|status|reply-file|help-note-draft)$/,
     /^\/platform\/support\/tickets\/\$\{[^}]+\}\/soma\/(summary|similar|reply-draft)$/,

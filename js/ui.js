@@ -64,3 +64,8 @@ export function form(name, inner, { submit = "Save", data = {}, extra = "", clas
 export function section(title, body) {
   return `<section class="panel"><h2>${esc(title)}</h2>${body}</section>`;
 }
+
+// Give one form's fields their own ids (`f-` becomes `prefix-`), so two forms on a page never share an id or a label.
+export function scoped(html, prefix) {
+  return String(html).replace(/(id|for|aria-describedby)="f-/g, `$1="${prefix}-`);
+}
