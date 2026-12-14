@@ -482,6 +482,15 @@ test("the nginx example sends the same CSP and keeps the console off search engi
   assert.doesNotMatch(conf, /location \/(staff|admin|soma)\b/, "the support host serves no hospital routes");
 });
 
+test("support.css has no unclosed comment, so the hidden rule and the colours apply", () => {
+  const css = readFileSync(join(root, "support.css"), "utf8");
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.doesNotMatch(stripped, /\/\*|\*\//, "every /* has its */");
+  // the signed-out page relies on this rule: without it the hidden rail covers the sign-in form
+  assert.match(stripped, /\[hidden\]\s*\{\s*display:\s*none !important;\s*\}/);
+  assert.match(stripped, /:root\s*\{[^}]*--rail:/);
+});
+
 test("support.css stays flat: no gradients, no pill shapes", () => {
   const css = readFileSync(join(root, "support.css"), "utf8");
   assert.doesNotMatch(css, /gradient/i);

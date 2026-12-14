@@ -1,5 +1,5 @@
 /* Relay, GEPER's support console. A navy rail taken from the GE mark, the ticket list and the open ticket side by side.
-   Flat colour and small corners only.
+   Flat colour and small corners only. */
 :root {
   color-scheme: light dark;
   --rail: #15224a; --rail-ink: #dfe6fb; --rail-muted: #9aa9d4; --rail-hover: #1f2f60; --rail-here: #2a3f7e;
